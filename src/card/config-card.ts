@@ -1,10 +1,18 @@
+import { modelLabel, supportedModels } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
-import type { LarkCliIdentityPreset } from '../config/profile-schema';
-import type { MessageReplyMode } from '../config/schema';
+import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
+import type { CotMessagesMode, MessageReplyMode } from '../config/schema';
 
 export interface ConfigFormOpts {
+  /** Profile's agent kind — decides which model catalog the picker shows. */
+  agentKind: AgentKind;
+  /** Deployment mode: 'personal' (default) or 'team'. */
+  mode: ProfileMode;
+  /** Current model selection (a value from {@link supportedModels}). */
+  model: string;
   messageReply: MessageReplyMode;
   showToolCalls: boolean;
+  cotMessages: CotMessagesMode;
   maxConcurrentRuns: number;
   /** 0 means "disabled". */
   runIdleTimeoutMinutes: number;
@@ -14,6 +22,9 @@ export interface ConfigFormOpts {
   allowedChats: string[];
   admins: string[];
   knownChats: KnownChat[];
+  /** URL of the running local web console (supervisor `--web-ui` mode). Shown
+   * at the top of the card when present; omitted when no console is running. */
+  consoleUrl?: string;
 }
 
 function collapsedAccessPanel(title: string, elements: object[]): object {
@@ -53,7 +64,20 @@ function chatList(chatIds: string[], knownChats: KnownChat[]): string {
 
 /** Form card for `/config`. */
 export function configFormCard(opts: ConfigFormOpts): object {
+  const teamMode = opts.mode === 'team';
+  const teamOverrideNote =
+    '\n\n_⚠️ 团队版已开启：本项被覆盖 —— 身份强制为「只允许应用身份」、访问控制不生效。切回个人版后恢复。_';
   const accessElements: object[] = [
+    ...(teamMode
+      ? [
+          {
+            tag: 'markdown',
+            content:
+              '_⚠️ **团队版已开启**：访问控制暂不生效 —— 任何人 @ bot 都能使用（管理命令仍限 owner/管理员）。切回个人版后以下白名单恢复生效。_',
+          },
+          { tag: 'hr' },
+        ]
+      : []),
     {
       tag: 'markdown',
       content: '_控制谁能通过私聊和群聊使用 bot。**留空 = 不响应聊天消息**。云文档评论按文档权限生效。_',
@@ -97,11 +121,55 @@ export function configFormCard(opts: ConfigFormOpts): object {
             '⚙️ **偏好设置**\n\n' +
             '调整 bot 的行为偏好。改完点提交后写入当前 profile 配置；消息和访问控制设置立即生效。',
         },
+        ...(opts.consoleUrl
+          ? [
+              {
+                tag: 'markdown',
+                content:
+                  `🖥️ **Web 控制台**（本机 127.0.0.1，可管理所有 profile 的启动/停止与配置）\n` +
+                  `[${opts.consoleUrl}](${opts.consoleUrl})`,
+              },
+            ]
+          : []),
         { tag: 'hr' },
         {
           tag: 'form',
           name: 'config_form',
           elements: [
+            {
+              tag: 'markdown',
+              content:
+                '**运行模式**\n' +
+                '_个人版(默认):Bot 是你一个人的助手,只有你和白名单用户能用,可携带你的个人授权访问文档/日历等_\n' +
+                '_团队版:Bot 是团队共用的助手,任何人 @ 即可使用(不做白名单校验);为避免他人借 Bot 动用你的个人权限,此模式下 CLI 强制只用应用(bot)身份,不使用个人授权_',
+            },
+            {
+              tag: 'select_static',
+              name: 'deploy_mode',
+              initial_option: opts.mode,
+              options: [
+                { text: { tag: 'plain_text', content: '个人版(默认)' }, value: 'personal' },
+                { text: { tag: 'plain_text', content: '团队版' }, value: 'team' },
+              ],
+            },
+            { tag: 'hr' },
+            {
+              tag: 'markdown',
+              content:
+                '**模型**\n' +
+                '_底层 agent 运行使用的模型_\n' +
+                '_「跟随默认」= 不指定,由 CLI/账号决定_',
+            },
+            {
+              tag: 'select_static',
+              name: 'model',
+              initial_option: opts.model,
+              options: supportedModels(opts.agentKind).map((m) => ({
+                text: { tag: 'plain_text', content: m.label },
+                value: m.value,
+              })),
+            },
+            { tag: 'hr' },
             {
               tag: 'markdown',
               content:
@@ -136,6 +204,24 @@ export function configFormCard(opts: ConfigFormOpts): object {
               options: [
                 { text: { tag: 'plain_text', content: '显示(默认)' }, value: 'show' },
                 { text: { tag: 'plain_text', content: '隐藏' }, value: 'hide' },
+              ],
+            },
+            {
+              tag: 'markdown',
+              content:
+                '\n**COT 过程消息**\n' +
+                '_关闭:只发送最终回复_\n' +
+                '_简略:展示 agent 过程文本和工具摘要_\n' +
+                '_详细:额外展示工具参数和输出摘要_',
+            },
+            {
+              tag: 'select_static',
+              name: 'cot_messages',
+              initial_option: opts.cotMessages,
+              options: [
+                { text: { tag: 'plain_text', content: '关闭' }, value: 'off' },
+                { text: { tag: 'plain_text', content: '简略' }, value: 'brief' },
+                { text: { tag: 'plain_text', content: '详细' }, value: 'detailed' },
               ],
             },
             {
@@ -188,7 +274,8 @@ export function configFormCard(opts: ConfigFormOpts): object {
               content:
                 '\n**lark-cli 身份策略**\n' +
                 '_只允许应用身份:使用 bot/app 能力,不访问个人资源_\n' +
-                '_允许用户身份:保留应用身份,并允许已授权用户访问个人日历、邮箱、云盘等资源_',
+                '_允许用户身份:保留应用身份,并允许已授权用户访问个人日历、邮箱、云盘等资源_' +
+                (teamMode ? teamOverrideNote : ''),
             },
             {
               tag: 'select_static',
@@ -250,6 +337,7 @@ export function configSavedCard(opts: ConfigFormOpts): object {
         : '纯文本';
   const summarize = (list: string[]): string =>
     list.length === 0 ? '_(空)_' : `${list.length} 项`;
+  const cotLabel = cotMessagesLabel(opts.cotMessages);
   return {
     schema: '2.0',
     config: { summary: { content: '偏好已保存' } },
@@ -259,17 +347,75 @@ export function configSavedCard(opts: ConfigFormOpts): object {
           tag: 'markdown',
           content:
             '✅ **偏好已保存**\n\n' +
+            `**运行模式**:\`${opts.mode === 'team' ? '团队版' : '个人版'}\`\n` +
+            `**模型**:\`${modelLabel(opts.agentKind, opts.model)}\`\n` +
             `**消息回复方式**:${replyLabel}\n` +
             `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
+            `**COT 过程消息**:\`${cotLabel}\`\n` +
             `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
             `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
             `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n\n` +
-            `**lark-cli 身份策略**:\`${opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
-            '🔒 **访问控制**\n' +
+            `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +
+            '🔒 **访问控制**' +
+            (opts.mode === 'team' ? '（_团队版下不生效,任何人可用_）' : '') +
+            '\n' +
             `**允许私聊的用户**:${summarize(opts.allowedUsers)}\n` +
             `**允许响应的群**:${summarize(opts.allowedChats)}\n` +
             `**管理员**:${summarize(opts.admins)}\n\n` +
             '下条消息开始生效。',
+        },
+      ],
+    },
+  };
+}
+
+function cotMessagesLabel(value: CotMessagesMode): string {
+  if (value === 'brief') return '简略';
+  if (value === 'detailed') return '详细';
+  return '关闭';
+}
+
+/**
+ * Shown after `/config` saves "群里不需要 @ bot" but the app is missing the
+ * `im:message.group_msg` scope. Guides the user through one-click incremental
+ * authorization via the link from `requestScopeGrantLink`.
+ */
+export function groupMsgScopeGrantCard(url: string, expireMins: number): object {
+  return {
+    schema: '2.0',
+    config: { summary: { content: '需要补授权' } },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content:
+            '⚠️ **「群里不需要 @ bot」还差一个权限**\n\n' +
+            '你已开启「不 @ bot 也回复」，但当前应用没有 **获取群组中所有消息**（`im:message.group_msg`）权限。' +
+            '没有它，飞书不会把群里非 @ 的消息推给 bot，所以这个设置暂时不生效。\n\n' +
+            `**点下面的链接补授权**（约 ${expireMins} 分钟内有效）：\n` +
+            `[🔗 点此一键授权](${url})\n\n` +
+            '_扫码/点击后会进入确认页，新权限已预填好，确认即可。授权成功后，群里新消息开始自动生效，无需重启。_\n' +
+            `_若链接打不开，可复制：_\n\`${url}\`\n\n` +
+            '_授权后若群里仍收不到非 @ 消息，发 `/reconnect` 重连一次即可。_',
+        },
+      ],
+    },
+  };
+}
+
+/** Replaces {@link groupMsgScopeGrantCard} in place once authorization completes. */
+export function groupMsgScopeGrantedCard(): object {
+  return {
+    schema: '2.0',
+    config: { summary: { content: '授权成功' } },
+    body: {
+      elements: [
+        {
+          tag: 'markdown',
+          content:
+            '✅ **授权成功**\n\n' +
+            '`im:message.group_msg` 权限已生效，群里非 @ bot 的消息从现在开始会触发回复。\n\n' +
+            '_若仍未生效，发 `/reconnect` 重连一次。_',
         },
       ],
     },

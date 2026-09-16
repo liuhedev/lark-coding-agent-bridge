@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import type { NormalizedMessage } from '@larksuite/channel';
 import type { AgentRun } from '../../../src/agent/types';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index';
@@ -45,11 +45,12 @@ describe('/reconnect profile lifecycle', () => {
   });
 
   it('starts the replacement bridge with replacement controls before swapping globals', async () => {
-    const source = await readFile(new URL('../../../src/cli/commands/start.ts', import.meta.url), 'utf8');
+    // Connect-before-disconnect reconnect now lives in the supervisor's ManagedProfile.
+    const source = await readFile(new URL('../../../src/runtime/supervisor.ts', import.meta.url), 'utf8');
 
-    expect(source).toContain('const nextControls = makeControls(nextRuntime.appPaths, next, nextRuntime.profileConfig)');
+    expect(source).toContain('const nextControls = this.makeControls(nextRuntime.appPaths, next, nextRuntime.profileConfig)');
     expect(source).toContain('controls: nextControls');
-    expect(source).toContain('controls = nextControls');
+    expect(source).toContain('this.controls = nextControls');
   });
 
   it('guards direct bridge disconnects and IM commands with the current profile runtime context', async () => {

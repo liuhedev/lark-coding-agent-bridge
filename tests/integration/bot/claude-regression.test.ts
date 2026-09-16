@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMessageReplyMode, getRequireMentionInGroup } from '../../../src/config/schema.js';
 import { PendingQueue } from '../../../src/bot/pending-queue.js';
-import type { NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import type { NormalizedMessage } from '@larksuite/channel';
 
 describe('Claude IM regression boundaries', () => {
   afterEach(() => {
@@ -57,7 +57,9 @@ describe('Claude IM regression boundaries', () => {
     const source = await readFile(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
 
     expect(source).toContain('respondToMentionAll: false');
-    expect(source).toContain('getRequireMentionInGroup(controls.cfg)');
+    // The group-mention gate honors a per-chat override first, then the global
+    // setting (both resolved by requireMentionForChat).
+    expect(source).toContain('requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId)');
     expect(source).toContain('!msg.mentionedBot');
     expect(source).toContain('msg.chatType !== \'p2p\'');
   });

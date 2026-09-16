@@ -1,7 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import type { NormalizedMessage } from '@larksuite/channel';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
 import { ProcessPool } from '../../../src/bot/process-pool.js';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index.js';
@@ -46,6 +46,7 @@ describe('/status and /doctor diagnostics', () => {
     const status = JSON.stringify(lastContent(h.channel));
     expect(status).toContain('旧 cwd');
     expect(status).toContain('active run');
+    expect(status).toContain('active scopes');
     expect(status).toContain('1/1 active');
     expect(status).toContain('owner API');
     expect(status).toContain('profile');

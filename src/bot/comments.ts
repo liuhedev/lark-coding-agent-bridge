@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { CommentEvent, LarkChannel } from '@larksuiteoapi/node-sdk';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import type { CommentEvent, LarkChannel } from '@larksuite/channel';
+import { claudeCapability, codexCapability, piCapability } from '../agent/capability';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import { getAgentStopGraceMs } from '../config/schema';
 import type { Controls } from '../commands';
@@ -17,7 +17,6 @@ import type { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
-import { addCommentReaction, removeCommentReaction } from './reaction';
 import {
   commentDocumentScopeId,
   commentScopeId,
@@ -56,18 +55,6 @@ export interface CommentReply {
   reply_id?: string;
   content?: { elements?: ReplyContentElement[] };
 }
-interface CommentGetResponse {
-  data?: { reply_list?: { replies?: CommentReply[] }; quote?: string; is_whole?: boolean };
-}
-interface CommentListItem {
-  comment_id?: string;
-  reply_list?: { replies?: CommentReply[] };
-  is_whole?: boolean;
-  quote?: string;
-}
-interface CommentListResponse {
-  data?: { items?: CommentListItem[]; has_more?: boolean; page_token?: string };
-}
 
 export interface CommentContext {
   question: string;
@@ -77,6 +64,11 @@ export interface CommentContext {
    * we react on. Undefined when we couldn't pinpoint a reply (top-level
    * comment with no replies fetched, etc.). */
   targetReplyId?: string;
+  /** Text of the replies in this comment thread that came before the @bot
+   * reply, chronological. Feishu delivers the whole thread but the bot is only
+   * @-ed on one reply; without these it can't see what the thread is about (a
+   * bare "说说你的思考" points at a discussion it would otherwise never see). */
+  priorReplies: string[];
 }
 
 export interface ExtractCommentQuestionInput {
@@ -190,14 +182,16 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
   // with a "Typing" reaction up-front so they know we got it; clear it in
   // the finally below regardless of how the run ends.
   const reactionAdded = ctx.targetReplyId
-    ? await addCommentReaction(channel, target.fileToken, target.fileType, ctx.targetReplyId)
+    ? await channel.comments.addReaction(target, ctx.targetReplyId)
     : false;
 
   try {
     const capability =
       controls.profileConfig.agentKind === 'codex'
         ? codexCapability(controls.profileConfig)
-        : claudeCapability(controls.profileConfig);
+        : controls.profileConfig.agentKind === 'pi'
+          ? piCapability(controls.profileConfig)
+          : claudeCapability(controls.profileConfig);
     const runTimeoutMs = commentRunTimeoutMs(sessions, runScopeId);
     const threadTimeoutMs = commentRunTimeoutMs(sessions, commentThreadScopeId);
     const commentTimeoutMs = runTimeoutMs !== undefined ? runTimeoutMs : threadTimeoutMs;
@@ -251,7 +245,8 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
           })
         : undefined;
       const sessionId =
-        canResumeAgentSession && capability.agentId === 'claude'
+        canResumeAgentSession &&
+        (capability.agentId === 'claude' || capability.agentId === 'pi')
           ? sessions.resumeFor(docSessionScopeId, cwdRealpath) ??
             sessions.resumeFor(legacyDocSessionScopeId, cwdRealpath)
           : undefined;
@@ -336,12 +331,19 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
             policy,
             event: e,
           });
-          if (capability.agentId === 'claude' && e.type === 'system' && e.sessionId) {
+          if (
+            (capability.agentId === 'claude' || capability.agentId === 'pi') &&
+            e.type === 'system' &&
+            e.sessionId
+          ) {
             sessions.set(docSessionScopeId, e.sessionId, policy.cwdRealpath);
           }
           switch (e.type) {
             case 'text':
               answer += e.delta;
+              break;
+            case 'final_text':
+              answer = e.content;
               break;
             case 'tool_use':
             case 'tool_result':
@@ -373,7 +375,9 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
           reason: 'policy-expired',
           commentScopeId: runScopeId,
         });
-        await postCommentReply(channel, target, evt, '本次评论任务已超时，请重新 @ 我。', { isWhole: ctx.isWhole }).catch((err) => {
+        await postCommentReply(channel, target, evt, '本次评论任务已超时，请重新 @ 我。', {
+          isWhole: ctx.isWhole,
+        }).catch((err) => {
           log.fail('comment', err, { step: 'postTimeoutReply' });
         });
         return;
@@ -404,12 +408,7 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
     }
   } finally {
     if (reactionAdded && ctx.targetReplyId) {
-      await removeCommentReaction(
-        channel,
-        target.fileToken,
-        target.fileType,
-        ctx.targetReplyId,
-      );
+      await channel.comments.removeReaction(target, ctx.targetReplyId);
     }
   }
 }
@@ -421,35 +420,44 @@ async function fetchCommentContext(
   target: ResolvedTarget,
   evt: CommentEvent,
 ): Promise<CommentContext> {
-  // Try .get first; for some comment types (block-anchored, etc.) it returns
-  // 1069307 even when we have read permission. Fall back to .list.
-  let replies: CommentReply[] = [];
-  let quote: string | undefined;
-  let isWhole = false;
-  try {
-    const r = (await channel.rawClient.drive.v1.fileComment.get({
-      params: { file_type: target.fileType },
-      path: { file_token: target.fileToken, comment_id: evt.commentId },
-    })) as CommentGetResponse;
-    replies = r?.data?.reply_list?.replies ?? [];
-    quote = r?.data?.quote || undefined;
-    isWhole = Boolean(r?.data?.is_whole);
-  } catch (err) {
-    const code = (err as { response?: { data?: { code?: number } } })?.response?.data?.code;
-    log.info('comment', 'get-fallback-list', { code });
-    const found = await findCommentViaList(channel, target, evt.commentId);
-    replies = found?.reply_list?.replies ?? [];
-    quote = found?.quote || undefined;
-    isWhole = Boolean(found?.is_whole);
-  }
-
+  // The SDK's CommentSurface internalizes the `.get` → paginated `.list`
+  // fallback (some comment types return 1069307 on `.get` despite read
+  // access). A genuine no-access (1069307 on both) propagates here so the
+  // caller's catch can log it as no-access.
+  const fetched = await channel.comments.fetch(target, evt.commentId);
+  const replies = fetched?.replies ?? [];
   const parsed = extractCommentQuestionFromReplies({ replyId: evt.replyId, replies });
+  // The whole thread comes back, but only one reply @-ed the bot. Carry the
+  // replies before it as context so the agent sees the discussion it's being
+  // pulled into, not just the pointer reply. `targetIdx < 0` (no reply_id, so
+  // the parser fell back to the last reply) → everything except that last one.
+  const targetIdx = parsed?.targetReplyId
+    ? replies.findIndex((reply) => reply.reply_id === parsed.targetReplyId)
+    : replies.length - 1;
+  const priorReplies = (targetIdx > 0 ? replies.slice(0, targetIdx) : [])
+    .map(replyElementsToText)
+    .filter((text) => text.length > 0);
   return {
     question: parsed?.question ?? '',
-    quote,
-    isWhole,
+    quote: fetched?.quote,
+    isWhole: Boolean(fetched?.isWhole),
     targetReplyId: parsed?.targetReplyId,
+    priorReplies,
   };
+}
+
+/** Flatten a comment reply's content elements into plain text (text runs and
+ * doc links; @-mention `person` elements are dropped as they carry no text). */
+function replyElementsToText(reply: CommentReply): string {
+  const elements = reply.content?.elements ?? [];
+  return elements
+    .map((el) => {
+      if (el.type === 'text_run') return el.text_run?.text ?? '';
+      if (el.type === 'docs_link') return el.docs_link?.url ?? '';
+      return '';
+    })
+    .join('')
+    .trim();
 }
 
 export function extractCommentQuestionFromReplies(
@@ -462,40 +470,8 @@ export function extractCommentQuestionFromReplies(
   targetReply ??= input.replies.at(-1);
   if (!targetReply) return null;
 
-  const elements = targetReply.content?.elements ?? [];
-  const question = elements
-    .map((el) => {
-      if (el.type === 'text_run') return el.text_run?.text ?? '';
-      if (el.type === 'docs_link') return el.docs_link?.url ?? '';
-      return '';
-    })
-    .join('')
-    .trim();
+  const question = replyElementsToText(targetReply);
   return { question, targetReplyId: targetReply.reply_id };
-}
-
-async function findCommentViaList(
-  channel: LarkChannel,
-  target: ResolvedTarget,
-  commentId: string,
-): Promise<CommentListItem | null> {
-  let pageToken: string | undefined;
-  for (let page = 0; page < 10; page++) {
-    const r = (await channel.rawClient.drive.v1.fileComment.list({
-      params: {
-        file_type: target.fileType,
-        page_size: 100,
-        ...(pageToken ? { page_token: pageToken } : {}),
-      },
-      path: { file_token: target.fileToken },
-    })) as CommentListResponse;
-    const items = r?.data?.items ?? [];
-    const hit = items.find((it) => it.comment_id === commentId);
-    if (hit) return hit;
-    if (!r?.data?.has_more || !r.data.page_token) break;
-    pageToken = r.data.page_token;
-  }
-  return null;
 }
 
 export function buildCommentPrompt(
@@ -514,6 +490,13 @@ export function buildCommentPrompt(
   if (ctx.quote) {
     parts.push('');
     parts.push(`用户选中的原文：\n> ${ctx.quote.replace(/\n/g, '\n> ')}`);
+  }
+  if (ctx.priorReplies.length > 0) {
+    parts.push('');
+    parts.push('这条评论 thread 里此前的讨论（按时间顺序，@你的那条不在其中）：');
+    ctx.priorReplies.forEach((text, i) => {
+      parts.push(`${i + 1}. ${text}`);
+    });
   }
   parts.push('');
   parts.push(`用户的问题：${ctx.question}`);
@@ -805,53 +788,11 @@ async function postCommentReply(
   text: string,
   opts: { isWhole?: boolean } = {},
 ): Promise<void> {
-  if (opts.isWhole) {
-    await createTopLevelCommentReply(channel, target, text);
-    log.info('comment', 'replied', { mode: 'new-top-level', reason: 'whole-comment' });
-    return;
-  }
-
-  // First try replying in-thread. SDK doesn't expose
-  // drive.v1.fileCommentReply.create, so we go through the generic
-  // Client.request which still handles auth.
-  const url = `/open-apis/drive/v1/files/${encodeURIComponent(target.fileToken)}/comments/${encodeURIComponent(
-    evt.commentId,
-  )}/replies?file_type=${encodeURIComponent(target.fileType)}`;
-  try {
-    await channel.rawClient.request({
-      method: 'POST',
-      url,
-      data: { content: { elements: [{ type: 'text_run', text_run: { text } }] } },
-    });
-    log.info('comment', 'replied', { mode: 'in-thread' });
-    return;
-  } catch (err) {
-    const code = (err as { response?: { data?: { code?: number } } })?.response?.data?.code;
-    // 1069302: whole-document comments don't accept replies — they have no
-    // thread, only a flat list. Fall back to posting a fresh top-level
-    // comment that quotes the user's question.
-    if (code !== 1069302) throw err;
-    log.info('comment', 'reply-fallback-create', { code });
-  }
-
-  await createTopLevelCommentReply(channel, target, text);
-  log.info('comment', 'replied', { mode: 'new-top-level' });
-}
-
-async function createTopLevelCommentReply(
-  channel: LarkChannel,
-  target: ResolvedTarget,
-  text: string,
-): Promise<void> {
-  await channel.rawClient.drive.v1.fileComment.create({
-    params: { file_type: target.fileType as 'doc' | 'docx' },
-    path: { file_token: target.fileToken },
-    data: {
-      reply_list: {
-        replies: [{ content: { elements: [{ type: 'text_run', text_run: { text } }] } }],
-      },
-    },
-  });
+  // CommentSurface tries in-thread first and, on the 1069302 that whole-doc
+  // comments return (no thread, only a flat list), falls back to posting a
+  // fresh top-level comment. When we already know it's whole-document, skip
+  // the doomed probe with `topLevel`.
+  await channel.comments.reply(target, evt.commentId, text, { topLevel: opts.isWhole });
 }
 
 function preview(text: string): string {

@@ -1,7 +1,7 @@
 import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { CommentEvent } from '@larksuiteoapi/node-sdk';
+import type { CommentEvent } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../../../src/agent/types.js';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
 import { handleCommentMention } from '../../../src/bot/comments.js';
@@ -15,6 +15,7 @@ import { SessionCatalog } from '../../../src/session/catalog.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
+import { makeFakeCommentSurface } from '../../helpers/fake-comment-surface.js';
 import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js';
 
 interface RequestRecord {
@@ -25,6 +26,7 @@ interface RequestRecord {
 
 interface FakeCommentChannel {
   requests: RequestRecord[];
+  comments: ReturnType<typeof makeFakeCommentSurface>;
   rawClient: {
     request(input: RequestRecord): Promise<unknown>;
     wiki: { v2: { space: { getNode(input: unknown): Promise<unknown> } } };
@@ -62,6 +64,29 @@ describe('comment run flow', () => {
     expect(opts.prompt).not.toContain('commentScopeId');
     expect(opts.prompt).not.toContain('docScopeId');
     expect(h.inThreadReplies).toEqual(['answer one']);
+  });
+
+  it('includes the prior thread replies as context when @-ed on a later reply', async () => {
+    const h = await createHarness({
+      commentReplies: [
+        { reply_id: 'reply-a', text: '这段方案有个风险' },
+        { reply_id: 'reply-b', text: '我觉得可以拆成两步' },
+        { reply_id: 'reply-1', text: '@bot 说说你的思考' },
+      ],
+    });
+
+    await handleCommentMention(h.deps(event({ commentId: 'comment-1', replyId: 'reply-1' })));
+
+    expect(h.agent.runOptions).toHaveLength(1);
+    const prompt = h.agent.runOptions[0]!.prompt;
+    // the two replies before the @bot reply are surfaced as context
+    expect(prompt).toContain('此前的讨论');
+    expect(prompt).toContain('这段方案有个风险');
+    expect(prompt).toContain('我觉得可以拆成两步');
+    // the @bot reply is the question, not duplicated into the prior-discussion list
+    expect(prompt).toContain('用户的问题：@bot 说说你的思考');
+    const priorBlock = prompt.slice(prompt.indexOf('此前的讨论'), prompt.indexOf('用户的问题'));
+    expect(priorBlock).not.toContain('说说你的思考');
   });
 
   it('shares Claude sessions across different comment threads in the same document', async () => {
@@ -195,6 +220,9 @@ async function createHarness(options: {
   sessionIds?: string[];
   threadIds?: string[];
   reactionFails?: boolean;
+  /** Full reply_list (chronological) returned by fileComment.get for comment-1.
+   * Lets a test model a thread with replies preceding the @bot reply. */
+  commentReplies?: Array<{ reply_id: string; text: string }>;
 } = {}): Promise<{
   tmp: TmpProfile;
   agent: FakeAgentAdapter;
@@ -224,7 +252,9 @@ async function createHarness(options: {
           : { sessionId: sessionIds[index] ?? `session-${index}` }),
         cwd: tmp.workspace,
       },
-      { type: 'text', delta: text },
+      agentKind === 'codex'
+        ? { type: 'final_text', content: text }
+        : { type: 'text', delta: text },
       {
         type: 'done',
         ...(agentKind === 'codex'
@@ -234,42 +264,56 @@ async function createHarness(options: {
       },
     ]);
   const agent = new FakeAgentAdapter({ events: eventRuns });
-  const channel: FakeCommentChannel = {
-    requests,
-    rawClient: {
-      async request(input) {
-        requests.push(input);
-        if (input.url.includes('/comments/reaction')) {
-          if (options.reactionFails) throw new Error('reaction failed');
-          return {};
-        }
-        if (input.url.includes('/replies?')) {
-          inThreadReplies.push(extractText(input.data));
-          return {};
-        }
+  const rawClient: FakeCommentChannel['rawClient'] = {
+    async request(input) {
+      requests.push(input);
+      if (input.url.includes('/comments/reaction')) {
+        if (options.reactionFails) throw new Error('reaction failed');
         return {};
-      },
-      wiki: {
-        v2: { space: { async getNode() { throw apiError(131005); } } },
-      },
-      drive: {
-        v1: {
-          fileComment: {
-            async get(input) {
-              const commentId = input.path.comment_id;
-              const replyId = commentId === 'comment-2' ? 'reply-2' : 'reply-1';
-              return commentGet(replyId, '@bot question');
-            },
-            async list() {
-              return { data: { items: [] } };
-            },
-            async create() {
-              return {};
-            },
+      }
+      if (input.url.includes('/replies?')) {
+        inThreadReplies.push(extractText(input.data));
+        return {};
+      }
+      return {};
+    },
+    wiki: {
+      v2: { space: { async getNode() { throw apiError(131005); } } },
+    },
+    drive: {
+      v1: {
+        fileComment: {
+          async get(input) {
+            const commentId = input.path.comment_id;
+            const replyId = commentId === 'comment-2' ? 'reply-2' : 'reply-1';
+            if (options.commentReplies && commentId === 'comment-1') {
+              return {
+                data: {
+                  reply_list: {
+                    replies: options.commentReplies.map((r) => ({
+                      reply_id: r.reply_id,
+                      content: { elements: [{ type: 'text_run', text_run: { text: r.text } }] },
+                    })),
+                  },
+                },
+              };
+            }
+            return commentGet(replyId, '@bot question');
+          },
+          async list() {
+            return { data: { items: [] } };
+          },
+          async create() {
+            return {};
           },
         },
       },
     },
+  };
+  const channel: FakeCommentChannel = {
+    requests,
+    rawClient,
+    comments: makeFakeCommentSurface(rawClient),
   };
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
@@ -337,34 +381,36 @@ async function createBlockingHarness(options: {
   const tmp = await createTmpProfile('comment-run-flow-blocking-');
   const requests: RequestRecord[] = [];
   const agent = new BlockingAgentAdapter(options.threadIds);
-  const channel: FakeCommentChannel = {
-    requests,
-    rawClient: {
-      async request(input) {
-        requests.push(input);
-        return {};
-      },
-      wiki: {
-        v2: { space: { async getNode() { throw apiError(131005); } } },
-      },
-      drive: {
-        v1: {
-          fileComment: {
-            async get(input) {
-              const commentId = input.path.comment_id;
-              const replyId = commentId === 'comment-2' ? 'reply-2' : 'reply-1';
-              return commentGet(replyId, '@bot question');
-            },
-            async list() {
-              return { data: { items: [] } };
-            },
-            async create() {
-              return {};
-            },
+  const rawClient: FakeCommentChannel['rawClient'] = {
+    async request(input) {
+      requests.push(input);
+      return {};
+    },
+    wiki: {
+      v2: { space: { async getNode() { throw apiError(131005); } } },
+    },
+    drive: {
+      v1: {
+        fileComment: {
+          async get(input) {
+            const commentId = input.path.comment_id;
+            const replyId = commentId === 'comment-2' ? 'reply-2' : 'reply-1';
+            return commentGet(replyId, '@bot question');
+          },
+          async list() {
+            return { data: { items: [] } };
+          },
+          async create() {
+            return {};
           },
         },
       },
     },
+  };
+  const channel: FakeCommentChannel = {
+    requests,
+    rawClient,
+    comments: makeFakeCommentSurface(rawClient),
   };
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
@@ -535,7 +581,7 @@ function codexRunWithProgress(threadId: string, progress: string, finalAnswer: s
       input: { command: 'lark-cli docs +fetch --api-version v2 --doc doc-token --doc-format markdown' },
     },
     { type: 'tool_result', id: `${threadId}-tool`, output: 'doc body', isError: false },
-    { type: 'text', delta: finalAnswer },
+    { type: 'final_text', content: finalAnswer },
     { type: 'done', threadId, terminationReason: 'normal' },
   ];
 }

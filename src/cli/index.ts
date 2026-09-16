@@ -24,6 +24,7 @@ import {
   runServiceUnregister,
 } from './commands/service';
 import { runStart } from './commands/start';
+import { runUi } from './commands/ui';
 
 const program = new Command();
 
@@ -39,7 +40,8 @@ program
   .description('Run the bridge in the foreground (was `start` in older versions)')
   .option('-c, --config <path>', 'path to config file')
   .option('--profile <name>', 'profile name to run')
-  .option('--agent <kind>', 'agent kind for a new profile (claude or codex)')
+  .option('--web-ui', 'run the machine-wide supervisor + local web console (hosts all profiles); default is a single-profile headless run')
+  .option('--agent <kind>', 'agent kind for a new profile (claude, codex or pi)')
   .option('--workspace <path>', 'initial working directory for first-run profile bootstrap')
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
@@ -48,6 +50,7 @@ program
   .action(async (opts: {
     config?: string;
     profile?: string;
+    webUi?: boolean;
     agent?: string;
     workspace?: string;
     appId?: string;
@@ -63,7 +66,7 @@ program
   .description('Migrate legacy bridge config/state into the current profile layout')
   .option('-c, --config <path>', 'path to config file')
   .option('--profile <name>', 'target profile name for legacy v1 config migration')
-  .option('--agent <kind>', 'agent kind for legacy v1 profile migration (claude or codex)')
+  .option('--agent <kind>', 'agent kind for legacy v1 profile migration (claude, codex or pi)')
   .action(async (opts: { config?: string; profile?: string; agent?: string }) => {
     await runMigrate(opts);
   });
@@ -82,7 +85,7 @@ profile
 profile
   .command('create <name>')
   .description('Create a profile from QR registration or existing app credentials')
-  .option('--agent <kind>', 'agent kind (claude or codex)')
+  .option('--agent <kind>', 'agent kind (claude, codex or pi)')
   .option('--workspace <path>', 'initial working directory for this profile')
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
@@ -135,6 +138,15 @@ profile
   });
 
 program
+  .command('ui')
+  .description('Open the local web console (config, profiles, online bots) in your browser')
+  .option('--profile <name>', 'profile name (defaults to active profile)')
+  .option('--print', 'print the URL instead of opening a browser')
+  .action(async (opts: { profile?: string; print?: boolean }) => {
+    await runUi(opts);
+  });
+
+program
   .command('ps')
   .description('List running bridge processes on this machine')
   .action(() => {
@@ -154,7 +166,8 @@ program
   .command('start')
   .description('Install (if needed) and start the bridge as an OS-managed daemon')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .option('--agent <kind>', 'agent kind for first-run profile bootstrap (claude or codex)')
+  .option('--web-ui', 'run the supervisor + web console as the background service (hosts all profiles) instead of a single profile')
+  .option('--agent <kind>', 'agent kind for first-run profile bootstrap (claude, codex or pi)')
   .option('--workspace <path>', 'initial working directory for first-run profile bootstrap')
   .option('--app-id <id>', 'use an existing Lark/Feishu app instead of QR app creation')
   .option('--app-secret <secret>', 'App Secret for --app-id; prefer interactive input on shared machines')
@@ -162,6 +175,7 @@ program
   .option('--skip-check-lark-cli', 'skip lark-cli pre-flight check (auto-install + bind)')
   .action(async (opts: {
     profile?: string;
+    webUi?: boolean;
     agent?: string;
     workspace?: string;
     appId?: string;
@@ -174,34 +188,38 @@ program
 
 program
   .command('stop')
-  .description('Stop the OS-managed daemon (unload from launchd; plist stays)')
+  .description('Stop the OS-managed daemon and disable autostart (service definition stays)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .action(async (opts: { profile?: string }) => {
-    await runServiceStop({ profile: opts.profile });
+  .option('--web-ui', 'target the supervisor service (auto-detected when no per-profile service exists)')
+  .action(async (opts: { profile?: string; webUi?: boolean }) => {
+    await runServiceStop({ profile: opts.profile, webUi: opts.webUi });
   });
 
 program
   .command('restart')
   .description('Restart the OS-managed daemon')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .action(async (opts: { profile?: string }) => {
-    await runServiceRestart({ profile: opts.profile });
+  .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .action(async (opts: { profile?: string; webUi?: boolean }) => {
+    await runServiceRestart({ profile: opts.profile, webUi: opts.webUi });
   });
 
 program
   .command('status')
   .description('Show OS service status (pid, last exit, log paths)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .action(async (opts: { profile?: string }) => {
-    await runServiceStatus({ profile: opts.profile });
+  .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .action(async (opts: { profile?: string; webUi?: boolean }) => {
+    await runServiceStatus({ profile: opts.profile, webUi: opts.webUi });
   });
 
 program
   .command('unregister')
   .description('Remove the OS service registration (bootout + delete plist)')
   .option('--profile <name>', 'profile name (defaults to active profile)')
-  .action(async (opts: { profile?: string }) => {
-    await runServiceUnregister({ profile: opts.profile });
+  .option('--web-ui', 'target the supervisor service instead of a per-profile one')
+  .action(async (opts: { profile?: string; webUi?: boolean }) => {
+    await runServiceUnregister({ profile: opts.profile, webUi: opts.webUi });
   });
 
 const secrets = program

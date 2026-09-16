@@ -2,15 +2,17 @@ import type {
   LarkChannel,
   LarkChannelOptions,
   NormalizedMessage,
-} from '@larksuiteoapi/node-sdk';
-import { Domain, LoggerLevel, createLarkChannel } from '@larksuiteoapi/node-sdk';
+} from '@larksuite/channel';
+import { createLarkChannel } from '@larksuite/channel';
 import { dirname, join } from 'node:path';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import { claudeCapability, codexCapability, piCapability } from '../agent/capability';
+import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import {
   buildAgentPrompt,
   type BridgePromptInteractiveCard,
   type BridgePromptMention,
   type BridgePromptQuotedMessage,
+  type BridgePromptTopicMessage,
 } from '../agent/prompt';
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
@@ -30,9 +32,9 @@ import { tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
+  getCotMessages,
   getMaxConcurrentRuns,
   getMessageReplyMode,
-  getRequireMentionInGroup,
   getRunIdleTimeoutMs,
   getShowToolCalls,
 } from '../config/schema';
@@ -43,9 +45,12 @@ import {
   toPolicyAttachment,
   toPromptAttachment,
 } from '../media/attachment';
-import { canUseDm, canUseGroup } from '../policy/access';
+import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
+import { MeetingManager } from '../meeting/manager';
+import type { VcRequestClient } from '../meeting/api';
+import { attachMeetingAgent, summarizeEndedMeeting } from '../meeting/orchestrator';
 import type { ScopeContext } from '../policy/run-policy';
-import { createOwnerRefreshController, type OwnerRawClient } from '../policy/owner';
+import { createOwnerRefreshController } from '../policy/owner';
 import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
@@ -56,13 +61,19 @@ import { handleCommentMention } from './comments';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
-import { configureNetwork } from './network-config';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
-import { fetchQuotedContext, type QuotedContext } from './quote';
+import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
+import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
+import {
+  consumeCotEvents,
+  CotClient,
+  CotPublisher,
+  finalAnswerOnlyState,
+} from './cot';
 
 const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
@@ -181,10 +192,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const pool = new ProcessPool(() => getMaxConcurrentRuns(controls.cfg));
   const executor = new RunExecutor({ agent, pool, activeRuns });
 
-  // Apply network-layer overrides (HTTP timeout + proxy from env). Idempotent;
-  // safe to call on every startChannel (used by /account change hot-reload too).
-  const netOverrides = configureNetwork();
-
   // Resolve the App Secret to plaintext. The config field can be a literal
   // string, a "${VAR}" template, or a {source, id} SecretRef referencing
   // the encrypted keystore / env / file / exec provider. Re-resolved on
@@ -201,13 +208,34 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       })
     : undefined;
   const activePolicyFingerprints = new Map<string, string>();
+  // Per-scope record of the model used on the last run, so a `/config` model
+  // switch can inject a one-time "model changed" note into the next (resumed)
+  // prompt. In-memory only: on restart the first run re-seeds silently.
+  const lastRunModelByScope = new Map<string, string>();
+  const cotClient = new CotClient({
+    tenant: cfg.accounts.app.tenant,
+    appId: cfg.accounts.app.id,
+    appSecret,
+  });
+  const threadModeOverrideWarnedChats = new Set<string>();
+  const logThreadModeOverride: LogThreadModeOverride = ({ chatId, resolvedMode, threadId }) => {
+    const fields = { chatId, cachedMode: resolvedMode, threadId };
+    if (threadModeOverrideWarnedChats.has(chatId)) {
+      log.info('chat', 'mode-overridden-by-thread', fields);
+      return;
+    }
+    threadModeOverrideWarnedChats.add(chatId);
+    log.warn('chat', 'mode-overridden-by-thread', fields);
+  };
 
   const opts: LarkChannelOptions = {
     appId: cfg.accounts.app.id,
     appSecret,
-    domain: cfg.accounts.app.tenant === 'lark' ? Domain.Lark : Domain.Feishu,
+    domain:
+      cfg.accounts.app.tenant === 'lark'
+        ? 'https://open.larksuite.com'
+        : 'https://open.feishu.cn',
     source: 'lark-channel-bridge',
-    loggerLevel: LoggerLevel.info,
     logger: buildQuietLogger(),
     policy: {
       dmMode: 'open',
@@ -234,8 +262,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // 8s handshake timeout (replaces hardcoded 15s). Fast-fail + fast-retry
     // beats slow-fail in unstable networks.
     handshakeTimeoutMs: 8_000,
-    // Optional WS-layer proxy agent (only when HTTPS_PROXY / HTTP_PROXY env set).
-    ...(netOverrides.agent ? { agent: netOverrides.agent } : {}),
+    // Per-request REST timeout — without a cap a slow API can hang the
+    // event-handling thread.
+    httpTimeoutMs: 30_000,
+    // Route WS + REST through HTTPS_PROXY / HTTP_PROXY when set (no-op otherwise).
+    respectProxyEnv: true,
   };
 
   const channel = createLarkChannel(opts);
@@ -251,9 +282,28 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     if (!firstMsg) return;
     pending.block(scope);
     void withTrace({ chatId: firstMsg.chatId }, async () => {
-      log.info('flush', 'start', { scope, batchSize: batch.length });
+      log.info('flush', 'start', {
+        scope,
+        batchSize: batch.length,
+        chatId: firstMsg.chatId,
+        threadId: firstMsg.threadId,
+        msgId: firstMsg.messageId,
+      });
       try {
-        const mode = await chatModeCache.resolve(channel, firstMsg.chatId);
+        const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
+        // Feishu/Lark converted topic groups may still resolve as `group` from
+        // the chat info API/cache, while message events already carry threadId.
+        // Treat threadId as authoritative for IM messages so scope and replies
+        // stay isolated per topic.
+        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
+        if (firstMsg.threadId && resolvedMode !== 'topic') {
+          chatModeCache.invalidate(firstMsg.chatId);
+          logThreadModeOverride({
+            chatId: firstMsg.chatId,
+            resolvedMode,
+            threadId: firstMsg.threadId,
+          });
+        }
         await runAgentBatch({
           channel,
           executor,
@@ -263,8 +313,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           media,
           batch,
           controls,
+          cotClient,
           callbackAuth,
           activePolicyFingerprints,
+          lastRunModelByScope,
           scope,
           mode,
         });
@@ -294,6 +346,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           msg,
           controls,
           chatModeCache,
+          logThreadModeOverride,
           executor,
           pool,
         }),
@@ -372,10 +425,50 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     },
   });
 
+  // In-meeting agent. Created before connect() so the `vc.bot.*` handlers are
+  // installed on the event dispatcher before any push can arrive; sessions are
+  // only created later (on /meeting join or an invite), so the late-bound
+  // botOpenId getter is resolved by then.
+  const meetingConfig = () => controls.profileConfig.meeting;
+  let meetingManager: MeetingManager | undefined;
+  if (meetingConfig().enabled) {
+    meetingManager = new MeetingManager({
+      client: channel.rawClient as unknown as VcRequestClient,
+      config: meetingConfig,
+      botOpenId: () => channel.botIdentity?.openId,
+      channel,
+      // Meeting over: optionally summarize to IM (config-gated inside).
+      onEnded: (session) =>
+        void summarizeEndedMeeting({
+          session,
+          channel,
+          controls,
+          executor,
+          activeRuns,
+          sessions,
+          ...(sessionCatalog ? { sessionCatalog } : {}),
+          workspaces,
+        }).catch((err) => log.warn('meeting', 'summary-failed', { err: String(err) })),
+      onSession: (session) =>
+        attachMeetingAgent({
+          session,
+          channel,
+          controls,
+          executor,
+          activeRuns,
+          sessions,
+          ...(sessionCatalog ? { sessionCatalog } : {}),
+          workspaces,
+        }),
+    });
+    meetingManager.attachPush();
+    controls.meeting = meetingManager;
+  }
+
   await channel.connect();
   const ownerRefresh = createOwnerRefreshController({
     controls,
-    rawClient: channel.rawClient as OwnerRawClient,
+    source: channel,
     appId: cfg.accounts.app.id,
   });
   await ownerRefresh.start();
@@ -420,6 +513,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ownerRefresh.stop();
       knownChatsRefresh.stop();
       keepalive.stop();
+      // Stop meeting timers but stay in the meetings: /reconnect tears the
+      // channel down and rebuilds it, and auto-leaving every meeting on a
+      // reconnect would be surprising.
+      meetingManager?.dispose();
+      controls.meeting = undefined;
       pending.cancelAll();
       const [disconnectResult, stopAllResult, ...flushResults] = await Promise.allSettled([
         channel.disconnect(),
@@ -469,21 +567,47 @@ async function sendNonAllowedGroupHint(
   chatId: string,
   replyToMessageId: string,
 ): Promise<void> {
-  const content = JSON.stringify({
-    text:
-      '当前群尚未加入响应列表，所以 bot 不会处理消息。\n' +
-      'Bot owner/管理员可在本群发 /invite group 加入白名单。',
-  });
+  const text =
+    '当前群尚未加入响应列表，所以 bot 不会处理消息。\n' +
+    'Bot owner/管理员可在本群发 /invite group 加入白名单。';
   try {
-    await channel.rawClient.im.v1.message.reply({
-      path: { message_id: replyToMessageId },
-      data: { msg_type: 'text', content },
-    });
+    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
   } catch {
-    await channel.rawClient.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { receive_id: chatId, msg_type: 'text', content },
-    });
+    await channel.send(chatId, { text });
+  }
+}
+
+/**
+ * The SDK (@larksuite/channel >= 0.4.1) normalizes a merge_forward whose
+ * sub-messages it could not fetch — after its own retries — to this exact
+ * sentinel, rather than the empty `<forwarded_messages/>` it emits for a
+ * genuinely empty forward. Distinguishing the two is the whole point of that
+ * fix: pre-0.4.1 a transient Feishu 5xx/timeout on `im.v1.message.get` was
+ * silently indistinguishable from empty, so the agent saw an empty forward and
+ * replied "转发内容是空的，请重新转发一次".
+ */
+const FORWARD_FETCH_FAILED_CONTENT = '<forwarded_messages status="fetch_failed"/>';
+
+/** True when a message is a merge_forward the SDK failed to fetch (see above). */
+function isForwardFetchFailed(msg: NormalizedMessage): boolean {
+  return (
+    msg.rawContentType === 'merge_forward' &&
+    msg.content.trim() === FORWARD_FETCH_FAILED_CONTENT
+  );
+}
+
+async function sendForwardFetchFailedHint(
+  channel: LarkChannel,
+  chatId: string,
+  replyToMessageId: string,
+): Promise<void> {
+  const text =
+    '这条合并转发的内容没能从飞书拉取到（上游超时/网络抖动，已自动重试仍失败），' +
+    '所以我没收到里面的消息。麻烦稍后重新转发一次。';
+  try {
+    await channel.send(chatId, { text }, { replyTo: replyToMessageId });
+  } catch {
+    await channel.send(chatId, { text });
   }
 }
 
@@ -498,9 +622,16 @@ interface IntakeDeps {
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
+  logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
 }
+
+type LogThreadModeOverride = (input: {
+  chatId: string;
+  resolvedMode: ChatMode;
+  threadId: string;
+}) => void;
 
 async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const {
@@ -514,20 +645,58 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     msg,
     controls,
     chatModeCache,
+    logThreadModeOverride,
     executor,
     pool,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const chatMode = await chatModeCache.resolve(channel, msg.chatId);
-  const scope = chatMode === 'topic' && msg.threadId
-    ? `${msg.chatId}:${msg.threadId}`
+  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
+  // Feishu delivers a sizable fraction of topic-group message events without a
+  // `thread_id` (notably the message that opens a new topic). We route topic
+  // replies (`replyInThread`) and isolate per-topic session scope off it, so a
+  // missing one makes the reply escape into a brand-new topic AND collapses the
+  // scope to the chat level. When getChatMode says this is a topic group but
+  // the event dropped `thread_id`, backfill it from the raw message — the same
+  // recovery the card-click path uses.
+  let threadId = msg.threadId;
+  if (!threadId && resolvedMode === 'topic') {
+    threadId = await lookupMessageThreadId(channel, msg.messageId);
+    if (threadId) {
+      log.info('intake', 'thread-id-backfilled', {
+        chatId: msg.chatId,
+        msgId: msg.messageId,
+        threadId,
+      });
+    }
+  }
+  // Carry the (possibly backfilled) threadId on the message so the batched
+  // flush — which reads `firstMsg.threadId` for reply routing and topic scope —
+  // sees it.
+  const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
+  // Some groups are converted into topic groups after creation. In that state
+  // getChatMode can lag behind the message event shape, so threadId is the
+  // stronger signal for topic-scoped sessions and reply routing.
+  const chatMode = threadId ? 'topic' : resolvedMode;
+  if (threadId && resolvedMode !== 'topic') {
+    chatModeCache.invalidate(msg.chatId);
+    logThreadModeOverride({
+      chatId: msg.chatId,
+      resolvedMode,
+      threadId,
+    });
+  }
+  const scope = chatMode === 'topic' && threadId
+    ? `${msg.chatId}:${threadId}`
     : msg.chatId;
   log.info('intake', 'enter', {
     scope,
     chatType: msg.chatType,
     chatMode,
+    resolvedMode,
+    threadId,
+    msgId: msg.messageId,
     sender: msg.senderId,
     preview,
     resources: msg.resources.length,
@@ -553,22 +722,42 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 
   // Group-mention policy. p2p is always unrestricted; in groups (regular and
   // topic) we drop messages that don't @bot when the user has opted into the
-  // quiet-by-default behavior. Slash commands are NOT exempt — the user
-  // chose strict mode so the group stays uniformly quiet unless mentioned.
-  // @全员 is already filtered by SDK (`respondToMentionAll: false`), so any
-  // event reaching here is either targeted or undirected chatter.
+  // quiet-by-default behavior. A per-chat override (set from /config's group
+  // picker) takes priority over the global setting, so one group can respond
+  // to everything while others stay @-only (or vice versa). Slash commands are
+  // NOT exempt — the user chose strict mode so the group stays uniformly quiet
+  // unless mentioned. @全员 is already filtered by SDK
+  // (`respondToMentionAll: false`), so any event reaching here is either
+  // targeted or undirected chatter.
   if (
     msg.chatType !== 'p2p' &&
-    getRequireMentionInGroup(controls.cfg) &&
+    requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
     !msg.mentionedBot
   ) {
     log.info('intake', 'skip-no-mention', { scope, chatType: msg.chatType });
     return;
   }
 
+  // A merge_forward whose sub-messages the SDK could not fetch (transient
+  // upstream failure, already retried inside @larksuite/channel) arrives as the
+  // fetch_failed sentinel. Feeding it to the agent would read as an empty
+  // forward, so surface a recoverable hint and skip the run — the user can
+  // resend once the upstream recovers.
+  if (isForwardFetchFailed(emsg)) {
+    log.warn('intake', 'forward-fetch-failed', {
+      scope,
+      msgId: emsg.messageId,
+      chatType: emsg.chatType,
+    });
+    await sendForwardFetchFailedHint(channel, emsg.chatId, emsg.messageId).catch((err) =>
+      log.warn('intake', 'forward-fetch-failed-hint-failed', { err: String(err) }),
+    );
+    return;
+  }
+
   const handled = await tryHandleCommand({
     channel,
-    msg,
+    msg: emsg,
     scope,
     chatMode,
     sessions,
@@ -577,7 +766,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     activeRuns,
     sessionCatalog,
     sessionCatalogIdentity: await commandSessionCatalogIdentity({
-      msg,
+      msg: emsg,
       scope,
       mode: chatMode,
       workspaces,
@@ -594,7 +783,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  const size = pending.push(scope, msg);
+  const size = pending.push(scope, emsg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
@@ -607,8 +796,10 @@ interface RunBatchDeps {
   media: MediaCache;
   batch: NormalizedMessage[];
   controls: Controls;
+  cotClient: CotClient;
   callbackAuth?: CallbackAuth;
   activePolicyFingerprints: Map<string, string>;
+  lastRunModelByScope: Map<string, string>;
   scope: string;
   mode: ChatMode;
 }
@@ -623,8 +814,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     media,
     batch,
     controls,
+    cotClient,
     callbackAuth,
     activePolicyFingerprints,
+    lastRunModelByScope,
     scope,
     mode,
   } = deps;
@@ -678,8 +871,63 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   }
 
-  const prompt = buildPrompt(batch, attachments, quotes, channel.botIdentity);
-  log.info('prompt', 'built', { promptChars: prompt.length, quotes: quotes.length });
+  // Topic upstream context. When the bot is pulled into a topic for the FIRST
+  // time (no session yet for this scope), the topic's earlier messages — the
+  // root question that may never have @-mentioned the bot, plus prior replies —
+  // live nowhere the agent can see them. Fetch them so it isn't blind to what
+  // the user is pointing at. An already-engaged topic keeps that history in its
+  // resumed session, so we skip the fetch there.
+  let topicContext: QuotedContext[] = [];
+  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
+    const exclude = new Set([...batchIds, ...quoteTargets]);
+    topicContext = await fetchTopicContext(channel, threadId, {
+      maxMessages: 40,
+      excludeIds: exclude,
+    });
+    if (topicContext.length > 0) {
+      log.info('topic', 'context-fetched', {
+        scope,
+        threadId,
+        count: topicContext.length,
+      });
+    }
+  }
+
+  // Detect a model switch since this scope's last run. When resuming an
+  // existing conversation the transcript still claims the old model, so tell
+  // the (now-switched) agent its model changed — otherwise it keeps echoing
+  // the previously-announced model. Only fires when a prior model was seen
+  // for this scope (never on the first run) and the selection actually
+  // changed. `requestedModel` (the `--model` value, or undefined for default)
+  // is reused below to log requested-vs-actual against the init event.
+  const agentKind = controls.profileConfig.agentKind;
+  const modelPref = controls.profileConfig.preferences.model;
+  const modelSelection = normalizeModelSelection(agentKind, modelPref);
+  const requestedModel = resolveModelArg(agentKind, modelPref);
+  const prevModel = lastRunModelByScope.get(scope);
+  const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
+  lastRunModelByScope.set(scope, modelSelection);
+  const extraInstructions = modelSwitched
+    ? [
+        `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
+          '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
+      ]
+    : undefined;
+
+  const prompt = buildPrompt(
+    batch,
+    attachments,
+    quotes,
+    topicContext,
+    channel.botIdentity,
+    extraInstructions,
+  );
+  log.info('prompt', 'built', {
+    promptChars: prompt.length,
+    quotes: quotes.length,
+    topicContext: topicContext.length,
+    ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
+  });
 
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
@@ -688,6 +936,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     replyTo: lastMsg.messageId,
     ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
   };
+  log.info('flush', 'reply-target', {
+    scope,
+    mode,
+    chatId,
+    threadId,
+    replyTo: sendOpts.replyTo,
+    replyInThread: sendOpts.replyInThread === true,
+  });
 
   const accessDecision =
     firstMsg.chatType === 'p2p'
@@ -702,7 +958,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const capability =
     controls.profileConfig.agentKind === 'codex'
       ? codexCapability(controls.profileConfig)
-      : claudeCapability(controls.profileConfig);
+      : controls.profileConfig.agentKind === 'pi'
+        ? piCapability(controls.profileConfig)
+        : claudeCapability(controls.profileConfig);
   const flow = await startRunFlow({
     scopeId: scope,
     scope: scopeContext,
@@ -756,6 +1014,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (evt.type === 'system' && evt.sessionId) {
       log.info('session', 'set', { sessionId: evt.sessionId });
     }
+    // Ground truth for "which model is actually running": claude reports the
+    // model it loaded in its init event. Logging requested-vs-actual reveals
+    // whether the --model pin took effect or claude silently fell back (e.g.
+    // an id this claude build/account doesn't recognize).
+    if (evt.type === 'system' && evt.model) {
+      log.info('session', 'model', {
+        requested: requestedModel ?? 'default',
+        actual: evt.model,
+      });
+    }
     if (evt.type === 'system' && evt.threadId) {
       log.info('session', 'set-thread', { threadId: evt.threadId });
     }
@@ -776,6 +1044,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   const replyMode = getMessageReplyMode(controls.cfg);
   log.info('flush', 'reply-mode', { mode: replyMode });
+  const cotMessages = getCotMessages(controls.cfg);
+  const cotEnabled = cotMessages !== 'off';
 
   // Re-read prefs on every flush so toggling /config mid-stream takes
   // effect immediately. Cheap object lookups, no allocation when on.
@@ -803,15 +1073,83 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // Add a "Typing" reaction to the triggering message as an instant ack, but
   // never let that outbound API call block agent event draining.
   const reactionPromise =
-    replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
+    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
 
   try {
+    if (cotEnabled) {
+      const cotPublisher = new CotPublisher({
+        client: cotClient,
+        chatId,
+        // The CoT bubble follows this origin message's thread. In a topic the
+        // triggering message is itself in-topic, so the bubble lands in the
+        // topic; message_cot has no thread_id receive type, so origin is the
+        // only lever we have (see CotClient.create).
+        originMessageId: lastMsg.messageId,
+        runId: execution.runId,
+        scope,
+        inputPreview: lastMsg.content,
+      });
+      await cotPublisher.start();
+      if (!cotPublisher.disabled) {
+        const cotDone = consumeCotEvents(execution.subscribe(), cotPublisher, {
+          detail: cotMessages,
+        });
+        const finalState = await processAgentStream(
+          handle,
+          eventStream,
+          scope,
+          idleTimeoutMs,
+          recordSession,
+          async () => {},
+        );
+        await cotDone;
+        if (cotPublisher.degradedReason) {
+          await sendCotDegradedNotice({
+            channel,
+            chatId,
+            scope,
+            sendOpts,
+            reason: cotPublisher.degradedReason,
+          });
+        }
+        await sendFinalReply({
+          channel,
+          chatId,
+          scope,
+          state: finalAnswerOnlyState(finalState),
+          replyMode,
+          sendOpts,
+          cardRenderOptions,
+        });
+        return;
+      }
+      log.warn('cot', 'fallback-existing-reply', { reason: 'create-disabled' });
+    }
+
     if (replyMode === 'card') {
       let latestState: RunState = initialState;
       let producerStarted = false;
       let cardCtrl:
         | { update(next: object | ((current: object) => object)): Promise<void> }
         | undefined;
+      const progress = createLazyProgressStream(scope, replyMode, () =>
+        channel.stream(
+          chatId,
+          {
+            card: {
+              initial: renderCard(initialState, cardRenderOptions),
+              producer: async (ctrl) => {
+                producerStarted = true;
+                if (progress.abandoned()) return;
+                cardCtrl = ctrl;
+                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                await renderDone;
+              },
+            },
+          },
+          sendOpts,
+        ),
+      );
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -820,43 +1158,63 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async (state) => {
           latestState = state;
+          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
             await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
           }
         },
       );
-      const streamDone = channel.stream(
-        chatId,
-        {
-          card: {
-            initial: renderCard(initialState, cardRenderOptions),
-            producer: async (ctrl) => {
-              producerStarted = true;
-              cardCtrl = ctrl;
-              await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
-              await renderDone;
-            },
+      try {
+        await awaitRenderAwareStream({
+          mode: replyMode,
+          progress,
+          renderDone,
+          producerStarted: () => producerStarted,
+          fallback: async (state) => {
+            if (controls.profileConfig.agentKind === 'codex') return;
+            if (renderText(filterForPrefs(state)).trim() === '') return;
+            await channel.send(
+              chatId,
+              { card: renderCard(filterForPrefs(state), cardRenderOptions) },
+              sendOpts,
+            );
           },
-        },
-        sendOpts,
-      );
-      await awaitRenderAwareStream({
-        mode: replyMode,
-        streamDone,
-        renderDone,
-        producerStarted: () => producerStarted,
-        fallback: async (state) => {
-          await channel.send(
-            chatId,
-            { card: renderCard(filterForPrefs(state), cardRenderOptions) },
-            sendOpts,
-          );
-        },
-      });
+        });
+      } catch (err) {
+        if (controls.profileConfig.agentKind !== 'codex') throw err;
+        log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+      }
+      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      if (controls.profileConfig.agentKind === 'codex') {
+        await sendFinalReply({
+          channel,
+          chatId,
+          scope,
+          state: finalReplyState(progress, filterForPrefs(latestState)),
+          replyMode,
+          sendOpts,
+          cardRenderOptions,
+        });
+      }
     } else if (replyMode === 'markdown') {
       let latestState: RunState = initialState;
       let producerStarted = false;
       let markdownCtrl: { setContent(markdown: string): Promise<void> } | undefined;
+      const progress = createLazyProgressStream(scope, replyMode, () =>
+        channel.stream(
+          chatId,
+          {
+            markdown: async (ctrl) => {
+              producerStarted = true;
+              if (progress.abandoned()) return;
+              markdownCtrl = ctrl;
+              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await renderDone;
+            },
+          },
+          sendOpts,
+        ),
+      );
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -865,35 +1223,42 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async (state) => {
           latestState = state;
+          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (markdownCtrl) {
             await markdownCtrl.setContent(renderText(filterForPrefs(state)));
           }
         },
       );
-      const streamDone = channel.stream(
-        chatId,
-        {
-          markdown: async (ctrl) => {
-            producerStarted = true;
-            markdownCtrl = ctrl;
-            await ctrl.setContent(renderText(filterForPrefs(latestState)));
-            await renderDone;
+      try {
+        await awaitRenderAwareStream({
+          mode: replyMode,
+          progress,
+          renderDone,
+          producerStarted: () => producerStarted,
+          fallback: async (state) => {
+            if (controls.profileConfig.agentKind === 'codex') return;
+            const body = renderText(filterForPrefs(state));
+            if (body.trim()) {
+              await channel.send(chatId, { markdown: body }, sendOpts);
+            }
           },
-        },
-        sendOpts,
-      );
-      await awaitRenderAwareStream({
-        mode: replyMode,
-        streamDone,
-        renderDone,
-        producerStarted: () => producerStarted,
-        fallback: async (state) => {
-          const body = renderText(filterForPrefs(state));
-          if (body.trim()) {
-            await channel.send(chatId, { markdown: body }, sendOpts);
-          }
-        },
-      });
+        });
+      } catch (err) {
+        if (controls.profileConfig.agentKind !== 'codex') throw err;
+        log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+      }
+      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      if (controls.profileConfig.agentKind === 'codex') {
+        await sendFinalReply({
+          channel,
+          chatId,
+          scope,
+          state: finalReplyState(progress, filterForPrefs(latestState)),
+          replyMode,
+          sendOpts,
+          cardRenderOptions,
+        });
+      }
     } else {
       // text mode: drain the agent stream without sending anything during
       // the run, then post the final rendered text once as a plain markdown
@@ -906,10 +1271,18 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async () => {},
       );
-      const body = renderText(filterForPrefs(finalState));
-      if (body.trim()) {
-        await channel.send(chatId, { markdown: body }, sendOpts);
-      }
+      await sendFinalReply({
+        channel,
+        chatId,
+        scope,
+        state:
+          controls.profileConfig.agentKind === 'codex'
+            ? finalAnswerOnlyState(filterForPrefs(finalState))
+            : filterForPrefs(finalState),
+        replyMode,
+        sendOpts,
+        cardRenderOptions,
+      });
     }
   } catch (err) {
     log.fail('stream', err);
@@ -917,6 +1290,258 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     activePolicyFingerprints.delete(scope);
     scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
+}
+
+interface LazyProgressStream {
+  /**
+   * Mirrors the underlying `channel.stream(...)` promise, and stays pending
+   * forever while no stream has been opened — so callers can race it against
+   * the render loop exactly as if the stream had been created up front.
+   */
+  readonly settled: Promise<unknown>;
+  opened(): boolean;
+  ensureOpen(): void;
+  /**
+   * True once the reply went out without this stream. A producer that starts
+   * after that must render nothing, or the user gets the same answer twice.
+   */
+  abandoned(): boolean;
+  abandon(): void;
+}
+
+/**
+ * Wrap a progress stream so the user-visible message is only created once the
+ * run has something worth showing (see `shouldOpenProgressStream`).
+ *
+ * The SDK starts a stream eagerly: `channel.stream(...)` sends a card before
+ * the producer runs, and finishes it with a "(no content)" placeholder when the
+ * producer never supplied any text. A Codex round that only produces a final
+ * answer (delivered separately by `sendFinalReply`) used to hit exactly that:
+ * an empty card sat in the chat for seconds until `recall-empty` cleaned it up.
+ */
+function createLazyProgressStream(
+  scope: string,
+  mode: 'card' | 'markdown',
+  open: () => Promise<unknown>,
+): LazyProgressStream {
+  let stream: Promise<unknown> | undefined;
+  let givenUp = false;
+  let settle!: (result: Promise<unknown>) => void;
+  const settled = new Promise<unknown>((resolve, reject) => {
+    settle = (result) => {
+      result.then(resolve, reject);
+    };
+  });
+  return {
+    settled,
+    opened: () => stream !== undefined,
+    ensureOpen: () => {
+      if (stream) return;
+      log.info('outbound', 'progress-stream-open', { scope, mode });
+      stream = open();
+      settle(stream);
+    },
+    abandoned: () => givenUp,
+    abandon: () => {
+      givenUp = true;
+    },
+  };
+}
+
+/**
+ * Is there anything in this state that will still be on screen when the run
+ * ends? Footer status lines ("正在思考…") don't count: the terminal event drops
+ * them, so a stream opened for a footer alone can still finish empty — which is
+ * the placeholder-then-recall churn we're avoiding.
+ *
+ * Terminal states don't count either. By then the stream has nothing left to
+ * stream, and whatever the run produced goes out as a normal reply
+ * (`sendFinalReply`, or the stream fallback) instead of a card that would be
+ * created only to be finished a moment later.
+ *
+ * `state` must already be `filterForPrefs`-projected, and emptiness is measured
+ * with `renderText` in both reply modes so it matches the rule
+ * `recallIfEmptyStreamedReply` applies: a stream we open is one that survives.
+ */
+function shouldOpenProgressStream(state: RunState): boolean {
+  if (state.terminal !== 'running') return false;
+  return renderText({ ...state, footer: null }).trim() !== '';
+}
+
+/**
+ * What Codex's dedicated final reply may carry, given what the progress stream
+ * already put on screen.
+ *
+ * `finalAnswerOnlyState` falls back to the run's text blocks when Codex held
+ * nothing back for the end — correct where nothing was streamed (CoT, text
+ * mode, a stream we gave up on), but those blocks are already visible once a
+ * stream rendered them, and repeating them posts the same words a second time.
+ * Codex leaves the answer in `blocks` more often than it looks: any abnormal
+ * turn end (`turn.failed`, or the process exiting before `turn.completed`)
+ * flushes the pending message as text instead of `final_text`.
+ *
+ * Terminal notices are dropped for the same reason — the stream rendered them.
+ */
+function finalReplyState(progress: LazyProgressStream, state: RunState): RunState {
+  if (!progress.opened() || progress.abandoned()) return finalAnswerOnlyState(state);
+  return {
+    ...state,
+    blocks: state.finalText ? [{ kind: 'text', content: state.finalText, streaming: false }] : [],
+    reasoning: { content: '', active: false },
+    footer: null,
+    terminal: 'done',
+    errorMsg: undefined,
+  };
+}
+
+/**
+ * Backstop for a progress stream that was opened on real content and still
+ * ended up empty — e.g. `/config` hiding tool calls mid-run, which retroactively
+ * empties a tool-only render. The SDK fills such a card with its "(no content)"
+ * placeholder, so recall it instead of leaving noise in the chat.
+ *
+ * `finalState` must already be `filterForPrefs`-projected (what the user sees).
+ */
+async function recallIfEmptyStreamedReply(
+  channel: LarkChannel,
+  progress: LazyProgressStream,
+  finalState: RunState,
+  scope: string,
+): Promise<void> {
+  if (!progress.opened()) return;
+  // An abandoned stream renders nothing, so whatever message it eventually
+  // posts is empty by construction. It is still in flight (that is why we gave
+  // up on it), so clean up in the background instead of blocking the run on it.
+  if (progress.abandoned()) {
+    void progress.settled.then(
+      (result) => recallStreamedMessage(channel, result, scope),
+      () => {},
+    );
+    return;
+  }
+  if (renderText(finalState).trim() !== '') return;
+  const result = await progress.settled.catch(() => undefined);
+  await recallStreamedMessage(channel, result, scope);
+}
+
+async function recallStreamedMessage(
+  channel: LarkChannel,
+  streamResult: unknown,
+  scope: string,
+): Promise<void> {
+  const messageId = (streamResult as { messageId?: string } | undefined)?.messageId;
+  if (!messageId) return;
+  try {
+    await channel.recallMessage(messageId);
+    log.info('outbound', 'recall-empty', { scope, messageId });
+  } catch (err) {
+    log.warn('outbound', 'recall-empty-failed', {
+      scope,
+      messageId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function sendFinalReply(input: {
+  channel: LarkChannel;
+  chatId: string;
+  scope: string;
+  state: RunState;
+  replyMode: ReturnType<typeof getMessageReplyMode>;
+  sendOpts: { replyTo: string; replyInThread?: boolean };
+  cardRenderOptions: { signCallback?: (action: string) => string };
+}): Promise<void> {
+  const body = renderText(input.state);
+
+  // Nothing deliverable to send (agent produced no text on a clean finish;
+  // error/interrupt/timeout keep `body` non-empty via their notices). Skip
+  // rather than post an empty card that renders as "(no content)".
+  if (!body.trim()) {
+    log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
+    return;
+  }
+
+  if (input.replyMode === 'card') {
+    const result = await input.channel.send(
+      input.chatId,
+      { card: renderCard(input.state, input.cardRenderOptions) },
+      input.sendOpts,
+    );
+    requireMessageReceipt(result, 'card');
+    log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
+  } else if (input.replyMode === 'markdown') {
+    if (body.trim()) {
+      const result = await input.channel.send(
+        input.chatId,
+        { markdown: body },
+        input.sendOpts,
+      );
+      requireMessageReceipt(result, 'markdown');
+      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
+    }
+  } else if (body.trim()) {
+    const result = await input.channel.send(
+      input.chatId,
+      { markdown: body },
+      input.sendOpts,
+    );
+    requireMessageReceipt(result, 'text');
+    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+  }
+}
+
+function requireMessageReceipt(result: { messageId?: string }, type: string): void {
+  if (!result.messageId?.trim()) {
+    throw new Error(`final ${type} reply missing message receipt`);
+  }
+}
+
+async function sendCotDegradedNotice(input: {
+  channel: LarkChannel;
+  chatId: string;
+  scope: string;
+  sendOpts: { replyTo: string; replyInThread?: boolean };
+  reason: string;
+}): Promise<void> {
+  log.warn('cot', 'degraded', {
+    scope: input.scope,
+    reason: input.reason,
+    replyInThread: input.sendOpts.replyInThread === true,
+  });
+  try {
+    await input.channel.send(
+      input.chatId,
+      { markdown: 'COT 过程消息更新失败，已停止展示过程；最终答案仍会继续发送。' },
+      input.sendOpts,
+    );
+  } catch (err) {
+    log.warn('cot', 'degraded-notice-failed', {
+      scope: input.scope,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function outboundLogFields(
+  input: {
+    scope?: string;
+    replyMode: ReturnType<typeof getMessageReplyMode>;
+    sendOpts?: { replyTo?: string; replyInThread?: boolean };
+  },
+  type: string,
+  body: string,
+  result?: { messageId?: string },
+): Record<string, unknown> {
+  return {
+    type,
+    scope: input.scope,
+    mode: input.replyMode,
+    chars: body.length,
+    messageId: result?.messageId,
+    replyTo: input.sendOpts?.replyTo,
+    replyInThread: input.sendOpts?.replyInThread === true,
+  };
 }
 
 /**
@@ -1035,7 +1660,7 @@ async function processAgentStream(
       state = finalizeIfRunning(state);
     }
   }
-  log.info('card', 'final', { terminal: state.terminal, interrupted: handle.interrupted });
+  log.info('card', 'final', { scope, terminal: state.terminal, interrupted: handle.interrupted });
   reportMetric('run_e2e_ms', Date.now() - runStart, { terminal: state.terminal });
   await flush(state);
   if (handle.interrupted) {
@@ -1046,12 +1671,12 @@ async function processAgentStream(
 
 async function awaitRenderAwareStream(input: {
   mode: 'card' | 'markdown';
-  streamDone: Promise<unknown>;
+  progress: LazyProgressStream;
   renderDone: Promise<RunState>;
   producerStarted: () => boolean;
   fallback: (state: RunState) => Promise<void>;
 }): Promise<void> {
-  const streamResult = input.streamDone.then(
+  const streamResult = input.progress.settled.then(
     () => ({ kind: 'stream' as const, ok: true as const }),
     (err) => ({ kind: 'stream' as const, ok: false as const, err }),
   );
@@ -1077,29 +1702,54 @@ async function awaitRenderAwareStream(input: {
     return;
   }
 
-  if (!input.producerStarted()) {
+  // Nothing durable ever showed up, so no progress message was opened at all
+  // (the common Codex final-only round). Whatever the run ended with still has
+  // to reach the user as a standalone reply.
+  if (!input.progress.opened()) {
+    log.info('outbound', 'progress-stream-skipped', { mode: input.mode });
+    await runFallbackReply(input.mode, first.state, input.fallback);
+    return;
+  }
+
+  // The run ended before the stream did. A producer that hasn't started yet is
+  // usually just a card still being created (two API round trips), so give the
+  // stream its grace window rather than replying immediately — an immediate
+  // fallback would post the same answer twice once the stream catches up.
+  const terminal = await Promise.race([
+    streamResult,
+    delay(STREAM_TERMINAL_GRACE_MS).then(() => undefined),
+  ]);
+
+  if (!terminal) {
+    if (input.producerStarted()) {
+      log.warn('stream', 'terminal-grace-expired', {
+        mode: input.mode,
+        graceMs: STREAM_TERMINAL_GRACE_MS,
+      });
+      void streamResult.then((result) => {
+        if (!result.ok) {
+          log.fail('stream', result.err, { mode: input.mode, step: 'stream-terminal-late' });
+        }
+      });
+      return;
+    }
+    // Still nothing on screen after the grace window: give up on the stream and
+    // reply without it. `abandon()` keeps a late producer from rendering the
+    // same answer again; the empty message it leaves is recalled in cleanup.
+    input.progress.abandon();
     log.warn('stream', 'producer-not-started-before-agent-terminal', { mode: input.mode });
     await runFallbackReply(input.mode, first.state, input.fallback);
     return;
   }
 
-  const terminal = await Promise.race([
-    streamResult,
-    delay(STREAM_TERMINAL_GRACE_MS).then(() => undefined),
-  ]);
-  if (!terminal) {
-    log.warn('stream', 'terminal-grace-expired', {
-      mode: input.mode,
-      graceMs: STREAM_TERMINAL_GRACE_MS,
-    });
-    void streamResult.then((result) => {
-      if (!result.ok) {
-        log.fail('stream', result.err, { mode: input.mode, step: 'stream-terminal-late' });
-      }
-    });
-    return;
+  if (!terminal.ok) {
+    // A stream that failed before producing anything delivered nothing, so the
+    // reply still has to go out; one that failed later already showed its
+    // content and the error is the caller's to handle.
+    if (input.producerStarted()) throw terminal.err;
+    log.fail('stream', terminal.err, { mode: input.mode, step: 'stream' });
+    await runFallbackReply(input.mode, first.state, input.fallback);
   }
-  if (!terminal.ok) throw terminal.err;
 }
 
 async function runFallbackReply(
@@ -1156,7 +1806,9 @@ function buildPrompt(
   batch: NormalizedMessage[],
   attachments: LocalAttachment[],
   quotes: QuotedContext[] = [],
+  topicContext: QuotedContext[] = [],
   botIdentity?: { openId: string; name?: string },
+  extraInstructions?: string[],
 ): string {
   const first = batch[0];
   if (!first) return '';
@@ -1196,8 +1848,12 @@ function buildPrompt(
       messageIds: batch.map((m) => m.messageId),
       source: 'im',
     },
-    instructions: BRIDGE_AGENT_INSTRUCTIONS,
+    instructions:
+      extraInstructions && extraInstructions.length > 0
+        ? [...BRIDGE_AGENT_INSTRUCTIONS, ...extraInstructions]
+        : BRIDGE_AGENT_INSTRUCTIONS,
     userInput: userPart,
+    ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
     quotedMessages: quotes.map(toPromptQuote),
     interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
     attachments: attachments.map(toPromptAttachment),
@@ -1279,6 +1935,18 @@ function toPromptQuote(q: QuotedContext): BridgePromptQuotedMessage {
     messageId: q.messageId,
     senderId: q.senderId,
     ...(q.senderName ? { senderName: q.senderName } : {}),
+    ...(q.createdAt ? { createdAt: q.createdAt } : {}),
+    rawContentType: q.rawContentType,
+    content: q.content,
+  };
+}
+
+function toPromptTopicMessage(q: QuotedContext): BridgePromptTopicMessage {
+  return {
+    messageId: q.messageId,
+    senderId: q.senderId,
+    ...(q.senderName ? { senderName: q.senderName } : {}),
+    ...(q.senderType ? { senderType: q.senderType } : {}),
     ...(q.createdAt ? { createdAt: q.createdAt } : {}),
     rawContentType: q.rawContentType,
     content: q.content,

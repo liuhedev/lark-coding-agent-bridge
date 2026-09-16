@@ -1,4 +1,4 @@
-import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
+import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import type { ChatModeCache } from '../bot/chat-mode-cache';
@@ -13,6 +13,7 @@ import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
+import { lookupMessageThreadId } from '../bot/thread-id';
 
 /** Marker key on a button's value object that flags the cardAction as
  * a callback that should be forwarded back to the agent instead
@@ -157,24 +158,6 @@ async function resolveScope(
     return { scope: chatId, threadId: undefined, mode };
   }
   return { scope: `${chatId}:${threadId}`, threadId, mode };
-}
-
-async function lookupMessageThreadId(
-  channel: LarkChannel,
-  messageId: string,
-): Promise<string | undefined> {
-  try {
-    const r = (await channel.rawClient.im.v1.message.get({
-      path: { message_id: messageId },
-    })) as { data?: { items?: { thread_id?: string }[] } };
-    return r?.data?.items?.[0]?.thread_id;
-  } catch (err) {
-    log.warn('cardAction', 'thread-id-lookup-failed', {
-      messageId,
-      err: err instanceof Error ? err.message : String(err),
-    });
-    return undefined;
-  }
 }
 
 function forwardToAgent(
